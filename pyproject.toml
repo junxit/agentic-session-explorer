@@ -34,7 +34,7 @@ test = [
 ]
 dev = [
     "sx[test,tui]",
-    "ruff==0.17.5",
+    "ruff==0.17.6",
 ]
 
 [build-system]
