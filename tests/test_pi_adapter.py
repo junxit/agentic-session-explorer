@@ -425,6 +425,7 @@ def test_liveness_is_the_transcripts_mtime(tmp_path):
 
 def test_the_confirmations_warn_that_pi_marks_no_open_session():
     """Delete and move dialogs say what removing a session Pi still has open does."""
+    pytest.importorskip("textual")
     from sx.tui.app import _open_session_caveat
 
     caveat = PiAdapter.open_session_caveat

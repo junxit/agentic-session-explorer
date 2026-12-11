@@ -1,9 +1,13 @@
-"""Tests for sx.render.messages_to_text: empty case and markup safety."""
+"""Tests for sx.tui.render.messages_to_text: empty case and markup safety."""
 
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("rich")
+
 from sx.model import Message, Role
-from sx.render import messages_to_text
+from sx.tui.render import messages_to_text
 
 
 def test_render_empty_messages():

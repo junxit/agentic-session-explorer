@@ -22,6 +22,9 @@ import time
 from datetime import datetime
 
 import pytest
+
+pytest.importorskip("textual")
+
 from textual.widgets import Button, DataTable, Input, Label
 
 from sx.adapters import base as base_mod

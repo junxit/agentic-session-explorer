@@ -56,6 +56,10 @@ want.
   before removing it (also available as a standalone export action).
 - **Forward-looking** — harnesses you have not installed yet appear grayed out
   and light up the moment their session store shows up on disk.
+- **With or without the TUI** — the interactive browser is optional. Where
+  Textual cannot be installed, `sx` is a command-line tool that needs nothing
+  but Python, and still lists, reads, exports and deletes sessions — through the
+  same preview and checks as the TUI. See [Without the TUI](#without-the-tui).
 
 ## Supported harnesses
 
@@ -256,7 +260,17 @@ title (`annotations/<id>.pbtxt`) and a presence lock (`presence/<id>.lock`).
 ## Run it
 
 You need [`uv`](https://docs.astral.sh/uv/). sx runs on Python 3.15 or newer, and
-uv downloads it automatically if you don't have it. Pick one of the two ways below.
+uv downloads it automatically if you don't have it.
+
+sx comes two ways, from the same repository:
+
+- **With the TUI** — `sx[tui]`, the interactive browser. It brings
+  [Textual](https://textual.textualize.io/) and Rich with it.
+- **Without it** — plain `sx`: every command but the browser, with nothing to
+  install beyond Python, for machines that cannot install Textual. See
+  [Without the TUI](#without-the-tui).
+
+Pick one of the two ways below to run either.
 
 ### Option A — run straight from GitHub, no install (`uvx`)
 
@@ -264,8 +278,11 @@ uv downloads it automatically if you don't have it. Pick one of the two ways bel
 added to your PATH:
 
 ```bash
-uvx --from git+https://github.com/junxit/agentic-session-explorer.git sx
+uvx --from "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git" sx
 ```
+
+Without the TUI, drop the `sx[tui] @` part:
+`uvx --from git+https://github.com/junxit/agentic-session-explorer.git sx list`.
 
 Typing that every time is a mouthful, so add an `sx` alias to your shell. The
 alias also sets `SX_NO_UPDATE_CHECK=1`, because `uvx` already pulls the latest
@@ -274,23 +291,27 @@ build — the in-app "update available" prompt would be redundant here.
 **zsh** — append to `~/.zshrc`:
 
 ```bash
-alias sx='SX_NO_UPDATE_CHECK=1 uvx --from git+https://github.com/junxit/agentic-session-explorer.git sx'
+alias sx='SX_NO_UPDATE_CHECK=1 uvx --from "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git" sx'
 ```
 
 **bash** — append to `~/.bashrc` (Linux) or `~/.bash_profile` (macOS):
 
 ```bash
-alias sx='SX_NO_UPDATE_CHECK=1 uvx --from git+https://github.com/junxit/agentic-session-explorer.git sx'
+alias sx='SX_NO_UPDATE_CHECK=1 uvx --from "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git" sx'
 ```
 
 **fish** — append to `~/.config/fish/config.fish`:
 
 ```fish
-alias sx 'env SX_NO_UPDATE_CHECK=1 uvx --from git+https://github.com/junxit/agentic-session-explorer.git sx'
+alias sx 'env SX_NO_UPDATE_CHECK=1 uvx --from "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git" sx'
 ```
 
 Then reload (`source ~/.zshrc`, etc.) and run `sx`, `sx list`, `sx --version` —
 arguments pass straight through the alias.
+
+An alias made before the TUI became optional has no `sx[tui] @` part, so it now
+runs sx without the TUI, and bare `sx` says so instead of opening the browser.
+Replace it with the one above.
 
 `uvx` caches builds, so a plain run may reuse a recent one. To force the newest
 commit, add `--refresh` to the alias's command, or pin a released tag with
@@ -301,18 +322,24 @@ commit, add `--refresh` to the alias's command, or pin a released tag with
 This puts a persistent `sx` on your PATH:
 
 ```bash
-uv tool install git+https://github.com/junxit/agentic-session-explorer.git
+uv tool install "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git"
 ```
 
-(From a local clone, `uv tool install .` works too.)
+Without the TUI, drop the `sx[tui] @` part. From a local clone,
+`uv tool install ".[tui]"` works too, or `uv tool install .` without the TUI.
 
 **Upgrade:**
 
 ```bash
 uv tool upgrade sx
 # or force the very latest commit on main:
-uv tool install --force git+https://github.com/junxit/agentic-session-explorer.git
+uv tool install --force "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git"
 ```
+
+`uv tool upgrade` keeps the TUI, or its absence, as installed. A copy installed
+before the TUI became optional is the exception: it was installed without
+`sx[tui]`, so an upgrade leaves the TUI out, and bare `sx` says so. Reinstall it
+once with the `--force` command above.
 
 If `sx` was installed under Python 3.13 or 3.14, `uv tool upgrade sx` stops with
 "the current Python version … does not satisfy Python>=3.15". Move the tool to
@@ -333,17 +360,83 @@ day** for a newer release and prints a one-line notice (the TUI shows a toast).
 The check is cached, times out fast, fails silently, and never blocks startup.
 Turn it off with `--no-update-check` or by exporting `SX_NO_UPDATE_CHECK=1`.
 
+### Without the TUI
+
+Plain `sx`, installed without `sx[tui]`, depends on nothing but Python. It is
+for machines that are not allowed to install Textual. Everything but the
+interactive browser works — `sx list`, `show`, `export`, `delete`, `orphans`,
+`move` and `memory` (see [Usage](#usage)) — and bare `sx` says how to get the
+browser instead of opening it.
+
+It also installs through a package mirror that carries neither Textual nor any
+build tool:
+
+- **Nothing to download.** sx is built with uv's own build backend, and uv uses
+  the copy built into it, so no build tool is fetched — as long as the
+  machine's uv is 0.13.8 or a later 0.13 release, the range `pyproject.toml`
+  asks for. `uvx --from git+…` and `uv tool install git+…` then fetch nothing
+  but sx itself, from GitHub.
+- **From a clone, run uv frozen.** `uv.lock` lists every optional package,
+  Textual included, at PyPI's addresses. Behind a mirror, a plain `uv run`
+  checks the lock against the mirror, and fails on the Textual the mirror does
+  not have — even though nothing asked for it. Frozen, uv takes the lock as it
+  is:
+
+  ```bash
+  export UV_FROZEN=1   # once, in the machine's shell profile
+  uv run sx list
+  ```
+
+  `uvx --from . sx list` from the clone needs no setting: like
+  `uv tool install`, it never reads `uv.lock`.
+
 ## Usage
 
 ```bash
-sx              # launch the interactive TUI
+sx              # launch the interactive TUI (installed with sx[tui])
 sx list         # list every discovered session as plain text
+sx show ID      # print a session's transcript as Markdown
+sx export ID    # write a session's transcript to a Markdown file
+sx delete ID    # permanently delete a session, after a preview
+sx orphans      # list orphaned files and folders (--delete removes them)
 sx move         # re-point a project's sessions at a new directory
 sx memory       # list, export or delete a project's memory
 sx harnesses    # show all known harnesses and their status
 sx version      # show the installed version and check for a newer one
 sx update       # show (or, with --run, execute) the upgrade command
 ```
+
+`ID` is a session's id, or at least its first four characters; `sx list` shows
+the first eight of each. A session that branched (Pi, Oh My Pi) is shown and
+exported as its current branch, or with `--branches appendix` or `tree`.
+
+### Deleting from the command line
+
+`sx delete` and `sx orphans --delete` confirm just as the TUI does: the same
+preview, built by the same code, and the same checks after you confirm.
+
+```bash
+sx delete 1f0a8c2e --dry-run           # the preview, and nothing else
+sx delete 1f0a8c2e                     # the preview, then a confirmation
+sx delete 1f0a8c2e --export-first      # archive it to ./session-exports first
+sx delete 1f0a8c2e --project-state     # its project's last session? take its state too
+sx orphans --delete --harness claude   # every Claude orphan, after a preview
+```
+
+- A session in use needs the phrase `DELETE`; any other needs a plain yes.
+  Deleting several orphans, or one that removes more than one path, needs
+  `DELETE <n>`. `--yes` answers for you, the phrase included; without a
+  terminal, nothing is deleted unless you pass it.
+- After you confirm, the session is checked again: one deleted elsewhere in the
+  meantime is reported gone, and one that turned live after you were asked for
+  a plain yes is left alone.
+- `--export-first` writes the archive before anything goes, and if that fails
+  nothing is deleted. For a session that branched, it archives the whole tree.
+- `--project-state` removes the project's own state — its memory, settings and
+  store folder — only with its last session, counted again after you confirm.
+- The exit status is `0` when everything asked for was done, `1` when anything
+  was refused, kept or canceled (a `--dry-run` predicts it), and `2` when the id
+  matches more than one session.
 
 ### Keys (in the TUI)
 
@@ -626,8 +719,10 @@ A few properties worth knowing:
 
 ```mermaid
 flowchart TD
-    TUI["Textual TUI"] --> REG["Adapter registry"]
-    CLI["CLI (sx list, move, memory, harnesses)"] --> REG
+    TUI["Textual TUI\n(optional: sx[tui])"] --> REG["Adapter registry"]
+    CLI["CLI (list, show, export, delete,\norphans, move, memory, harnesses)"] --> REG
+    TUI --> PRV["previews\n(what a delete confirmation shows)"]
+    CLI --> PRV
     REG --> BASE["HarnessAdapter (abstract)"]
     BASE -.-> FSG["fsguard\n(project present / missing / unknown,\norphan fingerprints)"]
     BASE --> JF["JsonlFolderAdapter"]
@@ -641,7 +736,7 @@ flowchart TD
     BASE --> OC["OpencodeAdapter\n(SQLite, row-level delete)"]
     BASE --> AG["AntigravityCliAdapter\n(SQLite per conversation,\nprotobuf steps)"]
     BASE --> DORM["dormant adapters\n(Cline, Cursor, Crush, ...)"]
-    REG --> DEL["DeleteService\n(guards + op-log)"]
+    REG --> DEL["DeleteService\n(plan, checks after confirming,\nguards + op-log)"]
     REG --> MOV["MoveService\n(re-point + relocate)"]
     REG --> MEM["memory\n(browse + export + delete)"]
     REG --> EXP["MarkdownExporter"]
@@ -668,12 +763,21 @@ protocol-buffer records; `protowire` reads them without a schema, and `locks`
 holds the lock probe and the `ps`/`lsof` scan that Antigravity and Oh My Pi
 share.
 
+The TUI is optional, so only `src/sx/tui/` may import Textual or Rich: ruff's
+`TID251` refuses the import anywhere else, and a test refuses one that sneaks
+in through another module. Deleting is written once for both front ends:
+`DeleteService` plans a session delete, and checks it again once it is
+confirmed; `previews` builds what the confirmation shows. The TUI's `d` and
+`sx delete` show the same preview and refuse the same things.
+
 ## Development
 
 ```bash
 uv sync --locked --extra dev
+uv run sx               # the TUI: the dev extra includes it
 uv run sx list
 uv run pytest -W error
+uv run --isolated --extra test pytest -W error   # the suite without Textual or Rich
 uv run ruff check
 uv run ruff format --check
 ```
@@ -685,10 +789,14 @@ debugger session, say).
 
 CI (`.github/workflows/ci.yml`) runs the same checks on every push to `main` or
 a `release/*` branch and on every pull request: lint and format on Ubuntu, and
-the full suite, with warnings as errors, on macOS. The suite does not pass on
-Linux yet, mostly in its Oh My Pi tests ([#17]). CI's tools are pinned exactly,
-like the dependencies: uv, Python, the runner images, and each action by commit
-SHA. Dependabot proposes updates to both.
+the full suite, with warnings as errors, on macOS — twice, with the TUI and
+without Textual or Rich, where the TUI's own tests skip themselves. A third job
+builds and runs sx without the TUI with no package index at all, as on a
+machine behind a mirror that carries neither. The suite does not pass on Linux
+yet, mostly in its Oh My Pi tests ([#17]). CI's tools are pinned exactly, like
+the dependencies: uv, Python, the runner images, and each action by commit SHA.
+Dependabot proposes updates to both. The one range is uv's build backend in
+`pyproject.toml`, on purpose: an exact pin would make uv download it.
 
 [#17]: https://github.com/junxit/agentic-session-explorer/issues/17
 
@@ -817,8 +925,8 @@ the confirmation you see is the whole truth about what is about to happen:
   and C1 alike, are replaced with visible glyphs (`␛`, `␇`; U+009B, which some
   terminals read as `ESC [`, shows as `␛[`) wherever `sx` shows them: the TUI's
   tree, transcripts, previews, dialogs and toasts; the output of `sx list`,
-  `sx move`, `sx memory` and `sx harnesses`; and exported Markdown, its headers
-  included.
+  `sx show`, `sx delete`, `sx orphans`, `sx move`, `sx memory` and
+  `sx harnesses`; and exported Markdown, its headers included.
 - **Rewrites are atomic and keep what they don't change.** A move writes a new
   copy beside the original and swaps it in. Lines it doesn't change, and lines
   it cannot parse, are copied byte for byte. In a line it does change, only the

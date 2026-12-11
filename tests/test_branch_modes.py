@@ -13,10 +13,13 @@ from pathlib import Path
 
 import pytest
 
+# Half of these tests render the TUI's viewer, which needs Rich.
+pytest.importorskip("rich")
+
 from sx.adapters.base import HarnessAdapter
 from sx.export import export_session, messages_to_markdown
 from sx.model import Branch, BranchMode, Capability, Message, Role, Session, Transcript
-from sx.render import MARKER_STYLE, messages_to_text, transcript_to_text
+from sx.tui.render import MARKER_STYLE, messages_to_text, transcript_to_text
 
 NOW = datetime(2026, 5, 30, 13, 0)
 

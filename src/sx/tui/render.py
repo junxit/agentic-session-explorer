@@ -1,15 +1,17 @@
-"""Render a normalized transcript (``list[Message]``) for display.
+"""Render a normalized transcript (``list[Message]``) for the TUI's viewer.
 
 This module is intentionally harness-agnostic: it operates only on
 :class:`~sx.model.Message` and :class:`~sx.model.Transcript`, so the same
-rendering is reused everywhere a transcript is shown. The Markdown counterpart
-lives in :mod:`sx.export`.
+rendering is reused everywhere the TUI shows a transcript. It builds Rich
+``Text``, so it lives with the TUI and comes with the ``tui`` extra; the plain
+Markdown counterpart, which the command line uses, lives in :mod:`sx.export`.
 """
 
 from __future__ import annotations
 
 from rich.text import Text
 
+from sx.export import marker_label
 from sx.model import BranchMode, Message, Role, Transcript
 from sx.util import sanitize_text
 
@@ -46,22 +48,6 @@ def _prefix_lines(text: str, prefix: str) -> str:
         The prefixed text.
     """
     return "\n".join(prefix + line for line in text.splitlines())
-
-
-def marker_label(message: Message) -> str:
-    """Return a divider marker's text as one sanitized line.
-
-    Shared with the Markdown exporter so a divider reads the same in the viewer
-    and in an export.
-
-    Args:
-        message: A message with ``marker`` set.
-
-    Returns:
-        The marker text, newlines folded into spaces and control characters
-        neutralized.
-    """
-    return sanitize_text(message.text.replace("\n", " ").strip())
 
 
 def messages_to_text(messages: list[Message]) -> Text:

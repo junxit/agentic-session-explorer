@@ -608,3 +608,65 @@ class ProjectLeftovers:
             bits.append(f"{len(self.paths)} path(s) · {human_size(self.size_bytes)}")
         bits.extend(self.config_notes)
         return " · ".join(bits) if bits else "nothing project-scoped"
+
+
+@dataclass(slots=True)
+class SessionDeletePlan:
+    """What deleting one session involves, worked out before it is confirmed.
+
+    The TUI and the command line confirm a session delete the same way: they
+    show this plan, ask, and hand it back to
+    :meth:`~sx.service.DeleteService.finish_session_delete`, which checks again
+    whatever may have changed while the user was deciding.
+
+    Attributes:
+        session: The session to delete.
+        live: Whether it was in use when the plan was made. The confirmation
+            must then ask for the typed phrase; a session that turns live only
+            afterwards is refused, since the phrase was never asked for.
+        preview: The dry run: every path the delete would remove or refuse.
+        leftovers: Per harness, the project-scoped state kept for the session's
+            project. It stays unless the cleanup is offered and chosen.
+        remaining: How many other sessions use the project, or ``None`` when
+            not every harness could be counted.
+    """
+
+    session: Session
+    live: bool
+    preview: DeleteResult
+    leftovers: dict[str, ProjectLeftovers] = field(default_factory=dict)
+    remaining: int | None = 0
+
+    @property
+    def offers_cleanup(self) -> bool:
+        """True if the project state can be offered for removal.
+
+        Only for the project's last session: while another session uses the
+        project, or one may (the count is unknown), its state stays.
+        """
+        return self.remaining == 0 and bool(self.leftovers)
+
+
+@dataclass(slots=True)
+class SessionDeleteOutcome:
+    """What :meth:`~sx.service.DeleteService.finish_session_delete` did.
+
+    Attributes:
+        result: What the delete removed and refused; ``None`` when it never ran
+            (see ``gone`` and ``became_live``).
+        gone: The session no longer existed; nothing was done.
+        became_live: The session turned live after a confirmation that did not
+            cover a live session; nothing was done.
+        cleanup: Per harness, what removing the project state did. Empty when it
+            was not asked for, or was kept (see ``cleanup_kept``).
+        cleanup_kept: Why project state that was asked for stayed — the end of a
+            sentence starting "Project state kept — " — or ``None``.
+        log_error: Why the op-log could not record what was done, or ``None``.
+    """
+
+    result: DeleteResult | None = None
+    gone: bool = False
+    became_live: bool = False
+    cleanup: dict[str, DeleteResult] = field(default_factory=dict)
+    cleanup_kept: str | None = None
+    log_error: str | None = None

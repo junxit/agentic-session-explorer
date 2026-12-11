@@ -4,14 +4,14 @@ version = "0.9.0"
 description = "Explore, archive, move, and safely delete the chat sessions AI coding agents (Claude Code, Codex, Gemini, Pi, Oh My Pi, Antigravity, and more) leave on your machine — all from one terminal TUI."
 readme = "README.md"
 requires-python = ">=3.15"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "junxit" }]
 keywords = ["tui", "claude-code", "codex", "gemini", "pi", "oh-my-pi", "antigravity", "sessions", "terminal"]
 
-dependencies = [
-    "textual==8.2.8",
-    "rich==15.0.0",
-]
+# None: without the `tui` extra, sx is a command-line tool that needs nothing
+# but Python, for machines that cannot install Textual.
+dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/junxit/agentic-session-explorer"
@@ -23,18 +23,28 @@ Changelog = "https://github.com/junxit/agentic-session-explorer/blob/main/change
 sx = "sx.cli:main"
 
 [project.optional-dependencies]
-dev = [
+# The interactive browser that bare `sx` opens: install `sx[tui]`.
+tui = [
+    "textual==8.2.8",
+    "rich==15.0.0",
+]
+test = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
+]
+dev = [
+    "sx[test,tui]",
     "ruff==0.17.5",
 ]
 
 [build-system]
-requires = ["hatchling==1.33.0"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/sx"]
+# uv's own backend. uv builds with the copy built into it, downloading nothing,
+# when this range admits its version — so sx still installs from source through
+# a package mirror that carries no build backend. An exact pin would allow that
+# for one uv release only, hence a range: one minor series, as uv recommends.
+# Raise it on purpose when uv moves to a new minor version.
+requires = ["uv_build>=0.13.8,<0.14"]
+build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -45,3 +55,15 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.ruff]
 line-length = 100
 target-version = "py315"
+
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+# Textual and Rich come only with the `tui` extra: nothing else may import them.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"textual".msg = "Textual is the optional `tui` extra; import it only under src/sx/tui/."
+"rich".msg = "Rich comes with the optional `tui` extra; import it only under src/sx/tui/."
+
+[tool.ruff.lint.per-file-ignores]
+"src/sx/tui/**" = ["TID251"]
+"tests/**" = ["TID251"]
