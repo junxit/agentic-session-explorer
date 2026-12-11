@@ -32,7 +32,6 @@ import asyncio
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -53,13 +52,21 @@ from sx.model import (
     Capability,
     DeleteResult,
     Orphan,
-    ProjectLeftovers,
     Session,
     Transcript,
 )
+from sx.previews import (
+    Run,
+    cleanup_summary,
+    leftovers_label,
+    orphan_phrase,
+    orphans_preview,
+    partial_delete_notice,
+    session_preview,
+)
 from sx.registry import build_registry
-from sx.render import transcript_to_text
-from sx.service import DeleteService, MoveService, move_summary
+from sx.service import DeleteService, MoveService, confirmed_orphans, move_summary
+from sx.tui.render import transcript_to_text
 from sx.tui.screens import (
     BranchModeScreen,
     ConfirmDeleteScreen,
@@ -68,7 +75,7 @@ from sx.tui.screens import (
     OrphanScreen,
     toast_safe,
 )
-from sx.util import claude_config_warning, human_size, is_under, sanitize_text
+from sx.util import claude_config_warning, human_size, sanitize_text
 
 _READY_STYLE = "bold green"
 _DORMANT_STYLE = "dim"
@@ -83,12 +90,8 @@ _LIVE_MOVE_WARNING = (
     "moving a session its harness still has open breaks it: the next write "
     "fails, or lands in a header-less fragment at the old path"
 )
-#: How many leftover paths a delete preview lists per harness.
-_LEFTOVER_PATHS_SHOWN = 8
-#: How many paths a toast names before it only counts the rest.
-_PATHS_NAMED = 3
-#: How many deletable orphans the delete-all confirmation lists the paths of.
-_ORPHANS_LISTED = 20
+#: What the delete preview says to do to remove the project state as well.
+_CLEANUP_HINT = "tick the box below to remove the above as well"
 
 
 def _safe(value: object) -> str:
@@ -150,41 +153,19 @@ def _store_owner(adapter) -> str | None:
     return _safe(owner.strip())
 
 
-def _partial_delete_notice(session: Session, outcome: DeleteResult) -> str:
-    """Say what a delete that refused something left on disk.
-
-    The delete did something — removed a path, or did the work its ``note``
-    describes — so it is not :attr:`~sx.model.DeleteResult.failed`, but it is
-    no success either: Oh My Pi's delete, for one, stops at a backup it cannot
-    remove and keeps the transcript. The first refusal is the one that
-    stopped the rest.
+def _styled(runs: list[Run]) -> Text:
+    """Turn a preview from :mod:`sx.previews` into styled text for a dialog.
 
     Args:
-        session: The session deleted.
-        outcome: What the delete did; ``refused`` is not empty.
+        runs: The preview.
 
     Returns:
-        The notification, escaped for :meth:`~textual.app.App.notify`.
+        The preview as one Rich ``Text``.
     """
-    stayed = list(outcome.refused)
-    names = ", ".join(toast_safe(path.name or path) for path in stayed[:_PATHS_NAMED])
-    if len(stayed) > _PATHS_NAMED:
-        names += f" and {len(stayed) - _PATHS_NAMED} more"
-    reason = toast_safe(next(iter(outcome.refused.values())))
-    done: list[str] = []
-    if outcome.removed:
-        done.append(f"{len(outcome.removed)} path(s) · {human_size(outcome.freed_bytes)}")
-    if outcome.note:
-        done.append(toast_safe(outcome.note))
-    if session.primary_path in outcome.refused:
-        return (
-            f"Session NOT deleted — {len(stayed)} path(s) stayed on disk, its transcript "
-            f"among them: {names} ({reason}). Removed only {' · '.join(done)}."
-        )
-    return (
-        f"Partly deleted — {len(stayed)} path(s) stayed on disk: {names} ({reason}). "
-        f"Removed {' · '.join(done)}."
-    )
+    text = Text()
+    for chunk, style in runs:
+        text.append(chunk, style=style)
+    return text
 
 
 def _mode_descriptions(transcript: Transcript) -> dict[BranchMode, str]:
@@ -206,103 +187,6 @@ def _mode_descriptions(transcript: Transcript) -> dict[BranchMode, str]:
             " · the current branch is EMPTY, so this exports no messages"
         )
     return descriptions
-
-
-def _contents_summary(path: Path) -> str:
-    """Describe what a directory target actually holds, for delete previews.
-
-    Deleting an orphaned folder is recursive, so the confirmation must say what
-    is inside it — transcripts and memory files in particular are easy to destroy
-    unknowingly when a folder is labeled merely "orphan".
-
-    Args:
-        path: The target about to be deleted.
-
-    Returns:
-        An indented one-line description, or ``""`` for non-directories.
-    """
-    if not path.is_dir():
-        return ""
-    try:
-        files = [p for p in path.rglob("*") if p.is_file()]
-    except OSError:
-        return ""
-    if not files:
-        return "      (empty directory)\n"
-    transcripts = [p for p in files if p.suffix == ".jsonl"]
-    memory = [p for p in files if p.suffix == ".md" and "memory" in p.parts]
-    bits = [f"{len(files)} file(s)"]
-    if transcripts:
-        bits.append(f"{len(transcripts)} transcript(s)")
-    if memory:
-        bits.append(f"{len(memory)} MEMORY file(s)")
-    return "      contains " + ", ".join(bits) + "\n"
-
-
-def _leftover_summary(path: Path, plan: ProjectLeftovers, session: Session) -> str:
-    """Describe what one leftover path holds, for the last-session preview.
-
-    The memory count comes from the adapter's own list rather than from file
-    names, and the session being deleted is called out when its files are
-    inside: those go whether or not the box is ticked.
-
-    Args:
-        path: One of ``plan.paths``.
-        plan: The harness's project-scoped state.
-        session: The session being deleted.
-
-    Returns:
-        An indented line ending in a newline, or ``""`` for anything that is
-        not a readable directory.
-    """
-    if not path.is_dir():
-        return ""
-    try:
-        files = [p for p in path.rglob("*") if p.is_file()]
-    except OSError:
-        return ""
-    if not files:
-        return "        (empty directory)\n"
-    bits = [f"{len(files)} file(s)"]
-    transcripts = sum(1 for p in files if p.suffix == ".jsonl")
-    if transcripts:
-        bits.append(f"{transcripts} transcript(s)")
-    memory = sum(1 for p in plan.memory_files if is_under(str(p), path))
-    if memory:
-        bits.append(f"{memory} memory file(s)")
-    line = "        contains " + ", ".join(bits)
-    if any(is_under(str(p), path) for p in session.paths):
-        line += " — this session's files among them"
-    return line + "\n"
-
-
-def _leftovers_label(leftovers: dict[str, ProjectLeftovers], adapters: dict) -> str:
-    """Label the opt-in box with what it would remove, as the preview lists it.
-
-    Named after what is actually there: a Pi session folder is neither memory
-    nor settings.
-
-    Args:
-        leftovers: Project-scoped state, per harness.
-        adapters: Adapters by name, for display names.
-
-    Returns:
-        The checkbox label.
-    """
-    names = [adapters[name].display if name in adapters else name for name in leftovers]
-    owners = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
-    paths = sum(len(plan.paths) for plan in leftovers.values())
-    memory = sum(len(plan.memory_files) for plan in leftovers.values())
-    notes = sum(len(plan.config_notes) for plan in leftovers.values())
-    bits: list[str] = []
-    if paths:
-        size = sum(plan.size_bytes for plan in leftovers.values())
-        bits.append(f"{paths} path(s), {human_size(size)}")
-    if memory:
-        bits.append(f"{memory} memory file(s)")
-    if notes:
-        bits.append(f"{notes} settings or history entry(s)")
-    return f"Also remove the {owners} project state listed above ({', '.join(bits)})"
 
 
 class SxApp(App):
@@ -818,112 +702,6 @@ class SxApp(App):
 
     # --- delete ----------------------------------------------------------
 
-    def _session_preview_text(
-        self, session: Session, leftovers: dict, remaining: int | None
-    ) -> Text:
-        """Render the delete preview for a session.
-
-        Shows the files that will go, any non-file work (database rows and
-        prompt-history rows, via ``note``), and anything the guard will refuse —
-        so the preview can never understate what a confirmation is about to
-        destroy. It also states what is being **kept**: a project's memory
-        outlives its conversations, and silently leaving it behind is how it ends
-        up orphaned with nothing pointing at it.
-
-        Everything shown that was read off disk — the title, paths, notes — is
-        sanitized, so a session cannot drive the terminal through its preview.
-
-        Args:
-            session: The session about to be deleted.
-            leftovers: Project-scoped state, per harness.
-            remaining: How many sessions would still reference the project, or
-                ``None`` when not every harness could be counted.
-        """
-        service = self._delete_service
-        if service is None:
-            return Text("Delete service unavailable.", style="red")
-        result = service.preview(session)
-        text = Text()
-        title = (session.title or session.session_id).replace("\n", " ").strip()
-        text.append(f"{_safe(title)}\n", style="bold")
-        text.append(
-            f"{_safe(session.harness)} · {_safe(session.project_path or '(unknown)')}\n\n",
-            style="dim",
-        )
-
-        for path in result.removed:
-            text.append(f"  • {_safe(path)}\n")
-        if result.note:
-            text.append(f"  • {_safe(result.note)}\n", style="bold yellow")
-        if not result.removed and not result.note:
-            text.append("Nothing to remove.\n", style="yellow")
-
-        text.append(
-            f"\nTotal: {len(result.removed)} path(s), {human_size(result.freed_bytes)}",
-            style="bold",
-        )
-        cascade = len(result.removed) - 1
-        if cascade > 0:
-            text.append(f"  (includes {cascade} correlated file(s))", style="dim")
-
-        if result.refused:
-            text.append(f"\n\n{len(result.refused)} target(s) will be refused:\n", style="red")
-            for path, reason in list(result.refused.items())[:5]:
-                text.append(f"  ✗ {_safe(path)} — {_safe(reason)}\n", style="red")
-
-        if leftovers:
-            text.append("\n\nThis project also has:\n", style="bold")
-            for name, plan in leftovers.items():
-                self._append_leftovers(text, name, plan, session)
-            if remaining is None:
-                text.append(
-                    "  kept — not every harness could be checked for other sessions "
-                    "in this project\n",
-                    style="yellow",
-                )
-            elif remaining > 0:
-                text.append(
-                    f"  kept — {remaining} other session(s) still use this project\n",
-                    style="green",
-                )
-            else:
-                text.append(
-                    "  this is the LAST session for this project; tick the box "
-                    "below to remove the above as well\n",
-                    style="yellow",
-                )
-        return text
-
-    def _append_leftovers(
-        self, text: Text, name: str, plan: ProjectLeftovers, session: Session
-    ) -> None:
-        """List one harness's project-scoped state in a delete preview.
-
-        Each path is named, with what it holds; then the memory documents and
-        the settings the cleanup would edit.
-
-        Args:
-            text: The preview being built (appended to in place).
-            name: The harness's name.
-            plan: Its project-scoped state.
-            session: The session being deleted.
-        """
-        adapter = self._adapters_by_name.get(name)
-        text.append(f"  {adapter.display if adapter else _safe(name)}\n", style="bold")
-        for path in plan.paths[:_LEFTOVER_PATHS_SHOWN]:
-            kind = "folder" if path.is_dir() else "file"
-            text.append(f"    • {kind} {_safe(path)}\n")
-            text.append(_leftover_summary(path, plan, session), style="dim")
-        hidden = len(plan.paths) - _LEFTOVER_PATHS_SHOWN
-        if hidden > 0:
-            text.append(f"    … and {hidden} more path(s)\n", style="dim")
-        if plan.memory_files:
-            names = ", ".join(_safe(path.name) for path in plan.memory_files[:5])
-            more = " …" if len(plan.memory_files) > 5 else ""
-            text.append(f"    • {len(plan.memory_files)} memory file(s): {names}{more}\n")
-        for note in plan.config_notes:
-            text.append(f"    • {_safe(note)}\n")
-
     @work
     async def action_delete_session(self) -> None:
         """Permanently delete the highlighted session, after confirmation.
@@ -957,6 +735,9 @@ class SxApp(App):
     async def _delete_flow(self, service: DeleteService, session: Session) -> None:
         """Run the delete dialog for ``session`` and carry out what it confirms.
 
+        The plan and the checks made after the dialog are the service's, shared
+        with ``sx delete``; this only asks, and says what happened.
+
         Args:
             service: The delete service.
             session: The session to delete.
@@ -964,14 +745,10 @@ class SxApp(App):
         adapter = self._adapters_by_name.get(session.harness)
         if self._gone(adapter, session):
             return
-        is_live = service.is_active(session)
-        leftovers = service.project_leftovers(session.project_path) if session.project_path else {}
-        remaining = service.remaining_sessions(session, self._sessions_by_harness)
-        preview = self._session_preview_text(session, leftovers, remaining)
+        plan = service.plan_session_delete(session, self._sessions_by_harness)
+        preview = _styled(session_preview(plan, self._adapters_by_name, cleanup_hint=_CLEANUP_HINT))
         bundle_label = (
-            _leftovers_label(leftovers, self._adapters_by_name)
-            if remaining == 0 and leftovers
-            else None
+            leftovers_label(plan.leftovers, self._adapters_by_name) if plan.offers_cleanup else None
         )
 
         export_modes = None
@@ -991,8 +768,8 @@ class SxApp(App):
             heading="Permanently delete this session?",
             preview=preview,
             can_export=True,
-            is_live=is_live,
-            typed_phrase="DELETE" if is_live else None,
+            is_live=plan.live,
+            typed_phrase="DELETE" if plan.live else None,
             bundle_label=bundle_label,
             export_modes=export_modes,
             # Not the viewer's mode: what is not archived here is gone for good.
@@ -1026,14 +803,12 @@ class SxApp(App):
                 )
                 return
             self.notify(f"Exported → {self._toast_safe(path)}")
-        # Deleted elsewhere while the dialog was open: the liveness check below
-        # cannot read a file that is not there and takes that for activity, and
-        # the delete would only report nothing to remove.
-        if self._gone(adapter, session):
+        # No await from here on: the checks and the delete run at once.
+        outcome = service.finish_session_delete(plan, cleanup=bool(result.get("bundle")))
+        if outcome.gone:
+            self._report_gone(session)
             return
-        if not is_live and service.is_active(session):
-            # Live sessions need the typed phrase, and this one was not live
-            # when the dialog opened, so the phrase was never asked for.
+        if outcome.became_live:
             self.notify(
                 "Nothing was deleted — the session became active while the dialog "
                 "was open. Press d again to confirm it as a live session.",
@@ -1041,27 +816,37 @@ class SxApp(App):
                 timeout=10,
             )
             return
-        outcome = service.delete(session)
-        if outcome.failed:
-            reason = next(iter(outcome.refused.values()), "unknown reason")
+        deleted = outcome.result
+        if deleted.failed:
+            reason = next(iter(deleted.refused.values()), "unknown reason")
             self.notify(
-                f"Nothing was deleted — {self._toast_safe(outcome.summary())} "
+                f"Nothing was deleted — {self._toast_safe(deleted.summary())} "
                 f"({self._toast_safe(reason)})",
                 severity="error",
                 timeout=10,
             )
-        elif outcome.refused:
-            self.notify(_partial_delete_notice(session, outcome), severity="warning", timeout=10)
-        else:
-            self.notify(f"Deleted: {self._toast_safe(outcome.summary())}")
-        if result.get("bundle") and leftovers:
-            # A transcript that stayed is a session the project still has.
-            kept = outcome.failed or session.primary_path in outcome.refused
-            self._delete_leftovers(service, session, kept, leftovers)
-        if service.last_log_error:
+        elif deleted.refused:
             self.notify(
-                f"Deletion happened but was NOT logged — "
-                f"{self._toast_safe(service.last_log_error)}",
+                partial_delete_notice(session, deleted, toast_safe),
+                severity="warning",
+                timeout=10,
+            )
+        else:
+            self.notify(f"Deleted: {self._toast_safe(deleted.summary())}")
+        if outcome.cleanup_kept:
+            self.notify(
+                f"Project state kept — {outcome.cleanup_kept}", severity="warning", timeout=10
+            )
+        elif outcome.cleanup:
+            refused = any(r.refused for r in outcome.cleanup.values())
+            self.notify(
+                self._toast_safe(cleanup_summary(outcome.cleanup)),
+                severity="warning" if refused else "information",
+                timeout=10,
+            )
+        if outcome.log_error:
+            self.notify(
+                f"Deletion happened but was NOT logged — {self._toast_safe(outcome.log_error)}",
                 severity="warning",
                 timeout=10,
             )
@@ -1094,66 +879,6 @@ class SxApp(App):
             f"Nothing was deleted — the session no longer exists: "
             f"{self._toast_safe(session.primary_path)} is gone. Press r to refresh the list.",
             severity="warning",
-            timeout=10,
-        )
-
-    def _delete_leftovers(
-        self,
-        service: DeleteService,
-        session: Session,
-        session_failed: bool,
-        leftovers: dict[str, ProjectLeftovers],
-    ) -> None:
-        """Remove the project state the user ticked, if it is still left over.
-
-        The box was offered from the session list scanned when the tree was
-        last built. A session started in the project since then would live in
-        the same folders, so the count is taken again from the stores first;
-        and if the session itself could not be deleted, the project still has
-        it, and its state stays too.
-
-        Args:
-            service: The delete service.
-            session: The session just deleted.
-            session_failed: Whether the session is still there: its delete
-                removed nothing, or its transcript was refused.
-            leftovers: The project state offered, per harness.
-        """
-        if session_failed:
-            self.notify(
-                "Project state kept — the session itself was not deleted.",
-                severity="warning",
-                timeout=10,
-            )
-            return
-        others = service.remaining_sessions(session)
-        if others is None:
-            self.notify(
-                "Project state kept — not every harness could be checked for other "
-                "sessions in this project.",
-                severity="warning",
-                timeout=10,
-            )
-            return
-        if others:
-            self.notify(
-                f"Project state kept — {others} other session(s) now use this project.",
-                severity="warning",
-                timeout=10,
-            )
-            return
-        bundle = service.delete_project_leftovers(leftovers)
-        freed = sum(r.freed_bytes for r in bundle.values())
-        refused = sum(len(r.refused) for r in bundle.values())
-        notes = [r.note for r in bundle.values() if r.note]
-        detail = f"project state removed · {human_size(freed)}"
-        if notes:
-            detail += " · " + " · ".join(notes)
-        if refused:
-            detail += f" · {refused} refused"
-        self.notify(
-            self._toast_safe(detail),
-            severity="warning" if refused else "information",
             timeout=10,
         )
 
@@ -1462,15 +1187,9 @@ class SxApp(App):
 
     def _collect_orphans(self) -> list[Orphan]:
         """Gather orphans from every capable, available adapter."""
-        orphans: list[Orphan] = []
-        for adapter in self._adapters_by_name.values():
-            if Capability.ORPHANS not in adapter.capabilities or not adapter.available():
-                continue
-            try:
-                orphans.extend(adapter.find_orphans())
-            except Exception:  # noqa: BLE001, S112
-                continue
-        return orphans
+        if self._delete_service is None:
+            return []
+        return self._delete_service.collect_orphans()
 
     def _orphan_caveat(self, orphans: list[Orphan]) -> str | None:
         """Return what the harnesses behind ``orphans`` say about what they have open.
@@ -1496,123 +1215,35 @@ class SxApp(App):
     ) -> list[tuple[Orphan, dict[Path, str]]] | None:
         """Show a confirm modal for one or many orphans.
 
-        The count shown and the typed-confirmation phrase are both derived from
+        The preview and the typed-confirmation phrase are both derived from
         ``orphans`` (the exact list the caller will delete), so what the user
         sees always matches what they must type — no re-scan drift. Each
         harness involved that warns about deleting what it has open says so
-        above the preview, as it does when a session is deleted. What the
-        delete will refuse is shown with why, a path inside an orphan that is
-        otherwise deletable included; past the first :data:`_ORPHANS_LISTED`
-        deletable orphans, one line counts the orphans and paths not listed.
+        above the preview, as it does when a session is deleted.
 
         Args:
             orphans: The orphan(s) about to be deleted.
 
         Returns:
-            If the user confirmed, each orphan in order, narrowed to what the
-            dialog showed as removable — its own paths, less those shown as
-            refused or found gone, so it may be left with none — paired with
-            the paths shown as refused and why. ``None`` if they canceled.
+            If the user confirmed, what to delete: see
+            :func:`~sx.service.confirmed_orphans`. ``None`` if they canceled.
         """
         if self._delete_service is None or not orphans:
             return None
-
-        if len(orphans) == 1:
-            orphan = orphans[0]
-            result = self._delete_service.preview_orphan(orphan)
-            previews = [(orphan, result)]
-            preview = Text()
-            preview.append(f"{_safe(orphan.reason)}\n", style="bold")
-            preview.append(f"{_safe(orphan.harness)} · {orphan.kind.value}\n\n", style="dim")
-            for path in result.removed:
-                preview.append(f"  • {_safe(path)}\n")
-                preview.append(_contents_summary(path), style="dim")
-            preview.append(f"\nTotal: {human_size(result.freed_bytes)}", style="bold")
-            if result.refused:
-                preview.append("\n\nThis will be REFUSED:\n", style="red")
-                for path, reason in result.refused.items():
-                    preview.append(f"  ✗ {_safe(path)} — {_safe(reason)}\n", style="red")
-            # One orphan can group many paths (stale artifacts are reported a
-            # class at a time), and removing many paths is a bulk delete: it
-            # needs the typed phrase, never a plain Enter.
-            removes = len(result.removed)
-            screen = ConfirmDeleteScreen(
-                heading="Permanently delete this orphan?",
-                preview=preview,
-                typed_phrase=f"DELETE {removes}" if removes > 1 else None,
-                caveat=self._orphan_caveat(orphans),
-            )
-        else:
-            # Dry-run every orphan so the totals reflect what the guard will
-            # actually allow, rather than the orphans' own reported sizes.
-            previews = [(o, self._delete_service.preview_orphan(o)) for o in orphans]
-            deletable = [(o, r) for o, r in previews if not r.failed]
-            refused = [(o, r) for o, r in previews if r.failed]
-            total = sum(r.freed_bytes for _, r in deletable)
-            listed, unlisted = deletable[:_ORPHANS_LISTED], deletable[_ORPHANS_LISTED:]
-
-            preview = Text()
-            preview.append(f"Delete ALL {len(orphans)} orphan(s)\n", style="bold")
-            preview.append(
-                f"{len(deletable)} deletable · {human_size(total)} reclaimable\n",
-                style="dim",
-            )
-            for _, result in listed:
-                for path in result.removed:
-                    preview.append(f"  • {_safe(path)}\n")
-                    preview.append(_contents_summary(path), style="dim")
-            if unlisted:
-                line = (
-                    f"  … and {len(unlisted)} more deletable orphan(s) not shown: "
-                    f"{sum(len(r.removed) for _, r in unlisted)} path(s) to delete"
-                )
-                kept = sum(len(r.refused) for _, r in unlisted)
-                if kept:
-                    line += f", {kept} refused"
-                preview.append(f"{line}\n", style="dim")
-            # A deletable orphan can still have paths the delete refuses.
-            stays = [item for _, result in listed for item in result.refused.items()]
-            if stays:
-                preview.append(
-                    f"\n{len(stays)} path(s) of the orphans listed will be REFUSED and "
-                    "left on disk:\n",
-                    style="red",
-                )
-                for path, reason in stays:
-                    preview.append(f"  ✗ {_safe(path)} — {_safe(reason)}\n", style="red")
-            if refused:
-                preview.append(
-                    f"\n{len(refused)} orphan(s) will be REFUSED and left on disk:\n",
-                    style="red",
-                )
-                for orphan, result in refused[:5]:
-                    reason = next(iter(result.refused.values()), "refused")
-                    preview.append(f"  ✗ {_safe(orphan.reason)} — {_safe(reason)}\n", style="red")
-                if len(refused) > 5:
-                    preview.append(
-                        f"  … and {len(refused) - 5} more refused orphan(s) not shown\n",
-                        style="red",
-                    )
-            screen = ConfirmDeleteScreen(
-                heading="Permanently delete every orphan?",
-                preview=preview,
-                typed_phrase=f"DELETE {len(orphans)}",
-                caveat=self._orphan_caveat(orphans),
-            )
+        previews = [(o, self._delete_service.preview_orphan(o)) for o in orphans]
+        screen = ConfirmDeleteScreen(
+            heading=(
+                "Permanently delete this orphan?"
+                if len(orphans) == 1
+                else "Permanently delete every orphan?"
+            ),
+            preview=_styled(orphans_preview(previews)),
+            typed_phrase=orphan_phrase(previews),
+            caveat=self._orphan_caveat(orphans),
+        )
         if await self.push_screen_wait(screen) is None:
             return None
-        # Delete only what the dialog showed as removable. A path it showed as
-        # refused stays refused even if the reason has lapsed since — the quiet
-        # window ran out while the phrase was being typed, say — and goes to
-        # the delete with its reason, for the op-log and the outcome. An orphan
-        # keeps its own paths rather than the dialog's list: a path the adapter
-        # deletes around what it keeps (an Oh My Pi bucket, emptied around its
-        # lock files) is listed as what is inside it, and must reach the
-        # delete whole, for the checks made on it at the moment of deletion.
-        return [
-            (replace(o, paths=[p for p in o.paths if p not in r.skipped]), dict(r.refused))
-            for o, r in previews
-        ]
+        return confirmed_orphans(previews)
 
     def action_show_orphans(self) -> None:
         """Open the orphan-cleanup screen."""

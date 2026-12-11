@@ -21,6 +21,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("textual")
+
 from rich.text import Text
 from textual.widgets import DataTable, Input, Label, Static, Tree
 

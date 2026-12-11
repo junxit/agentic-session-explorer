@@ -16,6 +16,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("textual")
+
 from textual.widgets import Button, Input, Static
 
 from sx.adapters import claude as claude_mod

@@ -19,6 +19,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("textual")
+
 from rich.text import Text
 from textual import events
 from textual.widgets import Button, Checkbox, OptionList, RichLog, Tree

@@ -462,7 +462,8 @@ def test_control_characters_are_neutralized_but_visible():
 
 def test_rendered_transcript_contains_no_escapes():
     """A hostile transcript cannot drive the terminal when viewed."""
-    from sx.render import messages_to_text
+    pytest.importorskip("rich")
+    from sx.tui.render import messages_to_text
 
     text = messages_to_text(
         [Message(Role.USER, text="x\x1b]52;c;cHduZWQ=\x07", thinking="t\x1b[31m")]

@@ -2,8 +2,12 @@
 
 Commands:
 
-* bare ``sx``      — launch the interactive TUI.
+* bare ``sx``      — launch the interactive TUI (needs the ``tui`` extra).
 * ``sx list``      — list discovered sessions, grouped by harness then project.
+* ``sx show``      — print one session's transcript as Markdown.
+* ``sx export``    — write one session's transcript to a Markdown file.
+* ``sx delete``    — permanently delete one session, after a preview.
+* ``sx orphans``   — list orphaned session files and folders, or delete them.
 * ``sx move``      — re-point a project's sessions at a new directory (and,
   with ``--relocate``, move the project directory itself first).
 * ``sx memory``    — list, export or delete the memory a harness keeps between
@@ -11,6 +15,10 @@ Commands:
 * ``sx harnesses`` — show every known harness and its status.
 * ``sx version``   — show the installed version and check GitHub for a newer one.
 * ``sx update``    — show (or run) the upgrade command when a newer release exists.
+
+Every command but the TUI needs nothing beyond Python itself, so ``sx``
+installed without the ``tui`` extra can still find, read, export and delete
+sessions. Its deletes go through the same plan, preview and checks as the TUI's.
 
 When run interactively, ``sx`` checks GitHub at most once a day for a newer
 release and prints a one-line notice. Disable with ``--no-update-check`` or
@@ -26,10 +34,26 @@ from pathlib import Path
 
 from sx import __version__
 from sx import update as update_mod
+from sx.export import (
+    SessionGoneError,
+    default_export_dir,
+    export_session,
+    load_transcript,
+    messages_to_markdown,
+    session_gone,
+)
 from sx.memory import discover_memories, export_memory
-from sx.model import Capability, Session
+from sx.model import BranchMode, Capability, Orphan, Session, SessionDeleteOutcome
+from sx.previews import (
+    cleanup_summary,
+    orphan_phrase,
+    orphans_preview,
+    partial_delete_notice,
+    plain,
+    session_preview,
+)
 from sx.registry import build_registry
-from sx.service import DeleteService, MoveService, move_summary
+from sx.service import DeleteService, MoveService, confirmed_orphans, move_summary
 from sx.util import (
     CLAUDE_CONFIG_ENV,
     claude_config_override,
@@ -43,6 +67,32 @@ LIVE_MOVE_WARNING = (
     "moving a session its harness still has open breaks it: the next write "
     "fails, or lands in a header-less fragment at the old path"
 )
+
+#: Shown before deleting a session that is in use.
+LIVE_DELETE_WARNING = (
+    "● LIVE — this session is in use, or was written within the last 90 seconds. "
+    "Delete it only if you are sure."
+)
+
+#: The shortest start of an id that ``sx show``, ``export`` and ``delete``
+#: accept: shorter ones match too easily, and ``delete`` acts on what matches.
+MIN_ID_PREFIX = 4
+
+#: What the delete preview says to do to remove the project state as well.
+_CLEANUP_HINT = "add --project-state to remove the above as well"
+
+
+class _Stop(Exception):
+    """Ends a command early; the problem has already been reported.
+
+    Attributes:
+        code: The exit code to end with.
+    """
+
+    def __init__(self, code: int) -> None:
+        """Store the exit code."""
+        super().__init__(code)
+        self.code = code
 
 
 def _safe(value: object) -> str:
@@ -321,11 +371,11 @@ def _print_move_plan(plans: dict, results: dict, adapters: dict) -> tuple[int, i
     return files, fields, moves
 
 
-def _confirm_move(*, strict: bool) -> bool:
+def _confirm(phrase: str | None = None) -> bool:
     """Ask for confirmation on a TTY, refusing outright when there is none.
 
     Args:
-        strict: Require the phrase ``MOVE`` rather than a simple yes.
+        phrase: A phrase the user must type exactly, rather than a simple yes.
 
     Returns:
         True if the user confirmed.
@@ -338,8 +388,8 @@ def _confirm_move(*, strict: bool) -> bool:
         )
         return False
     try:
-        if strict:
-            return input('\nType "MOVE" to proceed: ').strip() == "MOVE"
+        if phrase:
+            return input(f'\nType "{phrase}" to proceed: ').strip() == phrase
         return input("\nProceed? [y/N] ").strip().lower() in ("y", "yes")
     except EOFError, KeyboardInterrupt:
         print()
@@ -406,7 +456,7 @@ def cmd_move(args: argparse.Namespace) -> int:
 
     live = sum(len(plan.live) for plan in plans.values())
     strict = bool(live or args.relocate)
-    if not args.yes and not _confirm_move(strict=strict):
+    if not args.yes and not _confirm("MOVE" if strict else None):
         print("Canceled — nothing was changed.")
         return 1
 
@@ -490,7 +540,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
         "\nMemory is kept between sessions on purpose. Deleting it is permanent, "
         "and the sessions that wrote it will not restore it."
     )
-    if not args.yes and not _confirm_move(strict=True):
+    if not args.yes and not _confirm("DELETE"):
         print("Canceled — nothing was changed.")
         return 1
 
@@ -509,6 +559,432 @@ def cmd_memory(args: argparse.Namespace) -> int:
     if refused:
         print(f"⚠ {len(refused)} refused ({_safe(refused[0])})", file=sys.stderr)
     return 0 if removed else 1
+
+
+# --- one session: show, export, delete -------------------------------------
+
+
+def _discover(adapters, harness: str | None) -> dict[str, list[Session]]:
+    """Discover the sessions of every installed, browsable harness.
+
+    Args:
+        adapters: The registry's adapters.
+        harness: Only this harness, if given.
+
+    Returns:
+        Each harness's sessions, by harness name. One whose discovery fails is
+        reported on stderr and left out.
+    """
+    pool: dict[str, list[Session]] = {}
+    for adapter in adapters:
+        if harness and adapter.name != harness:
+            continue
+        if Capability.BROWSE not in adapter.capabilities or not adapter.available():
+            continue
+        try:
+            pool[adapter.name] = list(adapter.discover())
+        except Exception as exc:  # noqa: BLE001 - one harness must not break the rest
+            print(f"⚠ {adapter.display}: discovery failed: {exc!r}", file=sys.stderr)
+    return pool
+
+
+def _find_session(pool: dict[str, list[Session]], wanted: str) -> Session:
+    """Find the one session ``wanted`` names: by its id, or the start of it.
+
+    An exact id always wins. Otherwise the start of an id must be at least
+    :data:`MIN_ID_PREFIX` characters long and match exactly one session.
+
+    Args:
+        pool: The sessions to look in, by harness.
+        wanted: What the user typed.
+
+    Returns:
+        The session.
+
+    Raises:
+        _Stop: Nothing matches (exit code 1), or several sessions do (2).
+    """
+    sessions = [session for found in pool.values() for session in found]
+    matches = [s for s in sessions if s.session_id == wanted]
+    if not matches and len(wanted) >= MIN_ID_PREFIX:
+        matches = [s for s in sessions if s.session_id.startswith(wanted)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        hint = ""
+        if len(wanted) < MIN_ID_PREFIX:
+            hint = f"; give at least {MIN_ID_PREFIX} characters of its id"
+        print(
+            f"No session matches {_safe(wanted)}{hint}. `sx list` shows each session's id.",
+            file=sys.stderr,
+        )
+        raise _Stop(1)
+    print(
+        f"{len(matches)} sessions match {_safe(wanted)}; give more of the id, or --harness:",
+        file=sys.stderr,
+    )
+    for session in matches[:10]:
+        title = _safe(session.title or "").strip()[:50]
+        print(
+            f"  {_safe(session.harness):<12} {_safe(session.session_id)}  {title}", file=sys.stderr
+        )
+    if len(matches) > 10:
+        print(f"  … and {len(matches) - 10} more", file=sys.stderr)
+    raise _Stop(2)
+
+
+def _lookup(args: argparse.Namespace) -> tuple[Session, dict, dict[str, list[Session]]]:
+    """Find the session ``args.session`` names, with the registry it came from.
+
+    Args:
+        args: Parsed CLI arguments (uses ``session`` and ``harness``).
+
+    Returns:
+        ``(session, adapters by name, every session discovered, by harness)``.
+
+    Raises:
+        _Stop: The harness or the session cannot be found, or is ambiguous.
+    """
+    adapters, errors = _registry(args)
+    _print_load_errors(errors)
+    by_name = {adapter.name: adapter for adapter in adapters}
+    if args.harness and args.harness not in by_name:
+        print(
+            f"No harness named {_safe(args.harness)}; `sx harnesses` lists them.",
+            file=sys.stderr,
+        )
+        raise _Stop(2)
+    pool = _discover(adapters, args.harness)
+    return _find_session(pool, args.session), by_name, pool
+
+
+def _gone(session: Session, *, nothing: str) -> str:
+    """Say that ``session`` no longer exists, so nothing was done to it.
+
+    Args:
+        session: A session found gone.
+        nothing: What was not done: ``"deleted"``, ``"exported"``.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"Nothing was {nothing} — the session no longer exists: "
+        f"{_safe(session.primary_path)} is gone."
+    )
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    """Handle ``sx show``: print one session's transcript as Markdown.
+
+    The same document ``sx export`` writes, less the time it was exported.
+    Everything read off disk is sanitized, so a transcript cannot drive the
+    terminal it is printed to.
+
+    Args:
+        args: Parsed CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    session, by_name, _ = _lookup(args)
+    adapter = by_name[session.harness]
+    try:
+        transcript = load_transcript(adapter, session)
+    except Exception as exc:  # noqa: BLE001 - a broken file must not end in a traceback
+        print(f"Could not read the session: {_safe(repr(exc))}", file=sys.stderr)
+        return 1
+    if not (transcript.current or transcript.branched) and session_gone(adapter, session):
+        print(_gone(session, nothing="shown"), file=sys.stderr)
+        return 1
+    mode = BranchMode(args.branches)
+    markdown = messages_to_markdown(
+        session, transcript.messages(mode), branches=transcript.describe(mode), exported=False
+    )
+    print(markdown, end="")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """Handle ``sx export``: write one session's transcript to a Markdown file.
+
+    The file never overwrites another: a name already taken gets a number.
+
+    Args:
+        args: Parsed CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    session, by_name, _ = _lookup(args)
+    dest = Path(args.dir).expanduser() if args.dir else None
+    try:
+        path = export_session(
+            by_name[session.harness], session, dest, mode=BranchMode(args.branches)
+        )
+    except SessionGoneError:
+        print(_gone(session, nothing="exported"), file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - a broken file must not end in a traceback
+        print(f"Export failed: {_safe(repr(exc))}", file=sys.stderr)
+        return 1
+    print(f"Exported → {_safe(path)}")
+    return 0
+
+
+def _cleanup_kept(plan) -> str | None:
+    """Say why ``--project-state`` cannot remove the project's state, if it cannot.
+
+    Args:
+        plan: The delete's :class:`~sx.model.SessionDeletePlan`.
+
+    Returns:
+        The end of a sentence starting "project state kept — ", or ``None``
+        when the state is offered, or there is none to keep.
+    """
+    if plan.offers_cleanup or not plan.leftovers:
+        return None
+    if plan.remaining is None:
+        return "not every harness could be checked for other sessions in this project."
+    return f"{plan.remaining} other session(s) still use this project."
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    """Handle ``sx delete``: permanently delete one session, after a preview.
+
+    The same plan, preview and checks as the TUI's ``d``, from
+    :class:`~sx.service.DeleteService`:
+
+    * the preview lists everything that goes, everything refused, and the
+      project state kept;
+    * a live session needs the phrase ``DELETE``, any other a plain yes
+      (``--yes`` skips the question; without a terminal it is required);
+    * ``--export-first`` writes the archive before the delete, and a failed
+      export stops it;
+    * after the confirmation the session is checked again: one deleted
+      elsewhere, or turned live, is left alone;
+    * the project state goes only with ``--project-state``, only for the
+      project's last session, and only if it is still the last when the delete
+      is done.
+
+    Args:
+        args: Parsed CLI arguments.
+
+    Returns:
+        Process exit code: ``0`` when everything asked for was done; ``1`` when
+        anything was refused, kept or canceled, or a dry run predicts it would
+        be; ``2`` when the session named is ambiguous.
+    """
+    session, by_name, pool = _lookup(args)
+    adapter = by_name[session.harness]
+    service = DeleteService(by_name)
+    if service.session_gone(session):
+        print(_gone(session, nothing="deleted"), file=sys.stderr)
+        return 1
+    plan = service.plan_session_delete(session, pool)
+    hint = "--project-state removes the above as well" if args.project_state else _CLEANUP_HINT
+    print(plain(session_preview(plan, by_name, cleanup_hint=hint)).rstrip("\n"))
+    if plan.live:
+        print(f"\n{LIVE_DELETE_WARNING}")
+    if caveat := _open_session_caveat(adapter):
+        print(f"⚠ {caveat}")
+    kept = _cleanup_kept(plan) if args.project_state else None
+    if kept:
+        print(f"\n--project-state: project state kept — {kept}")
+    dest = Path(args.dir).expanduser() if args.dir else default_export_dir()
+    if args.export_first:
+        print(f"\nExports it to {_safe(dest)} first; if that fails, nothing is deleted.")
+
+    if args.dry_run:
+        print("\nDry run — nothing was changed.")
+        return 1 if plan.preview.refused or kept else 0
+    if not args.yes and not _confirm("DELETE" if plan.live else None):
+        print("Canceled — nothing was changed.")
+        return 1
+
+    if args.export_first:
+        # Read again now, so the archive holds everything written until the
+        # delete; a session gone meanwhile has nothing left to archive.
+        if service.session_gone(session):
+            print(_gone(session, nothing="deleted"), file=sys.stderr)
+            return 1
+        try:
+            path = export_session(adapter, session, dest, mode=BranchMode(args.branches))
+        except SessionGoneError:
+            print(_gone(session, nothing="deleted"), file=sys.stderr)
+            return 1
+        except Exception as exc:  # noqa: BLE001 - any failure stops the delete
+            print(f"Export failed, so nothing was deleted: {_safe(repr(exc))}", file=sys.stderr)
+            return 1
+        print(f"Exported → {_safe(path)}")
+
+    outcome = service.finish_session_delete(plan, cleanup=args.project_state)
+    return _report_session_delete(session, outcome, cleanup_kept=bool(kept))
+
+
+def _report_session_delete(
+    session: Session, outcome: SessionDeleteOutcome, *, cleanup_kept: bool
+) -> int:
+    """Say what a confirmed session delete did, and return the exit code.
+
+    Args:
+        session: The session.
+        outcome: What :meth:`~sx.service.DeleteService.finish_session_delete` did.
+        cleanup_kept: Whether ``--project-state`` was asked for but could not be
+            offered, as the preview said.
+
+    Returns:
+        ``0`` when everything asked for was done, ``1`` otherwise.
+    """
+    if outcome.gone:
+        print(_gone(session, nothing="deleted"), file=sys.stderr)
+        return 1
+    if outcome.became_live:
+        print(
+            "Nothing was deleted — the session became active while waiting for "
+            "confirmation. Run the delete again to confirm it as a live session.",
+            file=sys.stderr,
+        )
+        return 1
+    result = outcome.result
+    code = 0
+    if result.failed:
+        reason = next(iter(result.refused.values()), "unknown reason")
+        print(f"Nothing was deleted — {_safe(result.summary())} ({_safe(reason)})", file=sys.stderr)
+        code = 1
+    elif result.refused:
+        print(partial_delete_notice(session, result), file=sys.stderr)
+        code = 1
+    else:
+        print(f"Deleted: {_safe(result.summary())}")
+    for path, reason in result.refused.items():
+        print(f"  ✗ {_safe(path)} — {_safe(reason)}", file=sys.stderr)
+
+    if outcome.cleanup_kept:
+        print(f"Project state kept — {outcome.cleanup_kept}", file=sys.stderr)
+        code = 1
+    elif outcome.cleanup:
+        print(_safe(cleanup_summary(outcome.cleanup)))
+        for res in outcome.cleanup.values():
+            for path, reason in res.refused.items():
+                print(f"  ✗ {_safe(path)} — {_safe(reason)}", file=sys.stderr)
+                code = 1
+    elif cleanup_kept:
+        code = 1
+    if outcome.log_error:
+        print(
+            f"⚠ the delete happened but was NOT logged — {_safe(outcome.log_error)}",
+            file=sys.stderr,
+        )
+    return code
+
+
+# --- orphans ---------------------------------------------------------------
+
+
+def _print_orphans(orphans: list[Orphan], by_name: dict) -> None:
+    """List orphans one per line: harness, kind, size, and why.
+
+    Args:
+        orphans: The orphans.
+        by_name: Adapters by name, for display names.
+    """
+    names = [by_name[o.harness].display if o.harness in by_name else o.harness for o in orphans]
+    width = max(len(name) for name in names)
+    for name, orphan in zip(names, orphans, strict=True):
+        print(
+            f"  {_safe(name):<{width}}  {orphan.kind.value:<13}  "
+            f"{human_size(orphan.size_bytes):>9}  {_safe(orphan.reason)}"
+        )
+    total = sum(orphan.size_bytes for orphan in orphans)
+    print(
+        f"\n{len(orphans)} orphan(s) · {human_size(total)} reclaimable. "
+        "See what deleting them would do: sx orphans --delete --dry-run"
+    )
+
+
+def cmd_orphans(args: argparse.Namespace) -> int:
+    """Handle ``sx orphans``: list orphaned session files and folders, or delete them.
+
+    ``--delete`` takes every orphan listed (``--harness`` narrows the list),
+    after the TUI's own preview: what goes, what each folder holds, and what
+    the guards will refuse. Several orphans, or one that removes more than one
+    path, need the phrase ``DELETE <n>``. Only what the preview showed as
+    removable is deleted, and each orphan is checked again as it goes: anything
+    that changed since the scan is refused.
+
+    Args:
+        args: Parsed CLI arguments.
+
+    Returns:
+        Process exit code: ``1`` when anything was refused or canceled, or a dry
+        run predicts a refusal.
+    """
+    adapters, errors = _registry(args)
+    _print_load_errors(errors)
+    by_name = {adapter.name: adapter for adapter in adapters}
+    service = DeleteService(by_name)
+    orphans = [
+        orphan
+        for orphan in service.collect_orphans()
+        if not args.harness or orphan.harness == args.harness
+    ]
+    if not orphans:
+        print("No orphans found.")
+        return 0
+    if not args.delete:
+        _print_orphans(orphans, by_name)
+        return 0
+
+    previews = [(orphan, service.preview_orphan(orphan)) for orphan in orphans]
+    print(plain(orphans_preview(previews)).rstrip("\n"))
+    caveats = (_open_session_caveat(by_name.get(orphan.harness)) for orphan in orphans)
+    for caveat in dict.fromkeys(caveat for caveat in caveats if caveat):
+        print(f"⚠ {caveat}")
+    if args.dry_run:
+        print("\nDry run — nothing was changed.")
+        return 1 if any(result.refused for _, result in previews) else 0
+    if not args.yes and not _confirm(orphan_phrase(previews)):
+        print("Canceled — nothing was changed.")
+        return 1
+
+    deleted = partly = freed = 0
+    failed: list[str] = []
+    stayed: dict[Path, str] = {}
+    log_error: str | None = None
+    for target, shown in confirmed_orphans(previews):
+        result = service.delete_orphan(target, refused=shown)
+        log_error = log_error or service.last_log_error
+        stayed.update(result.refused)
+        if result.failed:
+            failed.append(next(iter(result.refused.values()), "refused"))
+            continue
+        freed += result.freed_bytes
+        if result.refused:
+            partly += 1
+        else:
+            deleted += 1
+
+    if not deleted and not partly:
+        done = "Nothing was deleted"
+    elif not partly:
+        done = f"Deleted {deleted} orphan(s)"
+    elif deleted:
+        done = f"Deleted {deleted} orphan(s) whole and {partly} in part"
+    else:
+        done = f"Deleted {partly} orphan(s) in part"
+    if failed:
+        done += f" · {len(failed)} refused"
+    if deleted or partly:
+        done += f" · freed {human_size(freed)}"
+    print(done, file=sys.stderr if stayed else sys.stdout)
+    if stayed:
+        print(f"{len(stayed)} path(s) stayed on disk:", file=sys.stderr)
+        for path, reason in stayed.items():
+            print(f"  ✗ {_safe(path)} — {_safe(reason)}", file=sys.stderr)
+    if log_error:
+        print(f"⚠ the delete happened but was NOT logged — {_safe(log_error)}", file=sys.stderr)
+    return 1 if stayed else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -531,6 +1007,102 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only list sessions from this harness (e.g. claude, codex, gemini).",
     )
     p_list.set_defaults(func=cmd_list)
+
+    def session_args(parser: argparse.ArgumentParser, *, branches: BranchMode) -> None:
+        """Add the arguments every command acting on one session takes."""
+        parser.add_argument(
+            "session",
+            metavar="SESSION",
+            help=f"The session's id, or its first {MIN_ID_PREFIX}+ characters (sx list).",
+        )
+        parser.add_argument("--harness", help="Only look in this harness, when an id is ambiguous.")
+        parser.add_argument(
+            "--branches",
+            choices=[mode.value for mode in BranchMode],
+            default=branches.value,
+            help=(
+                "For a session that branched (Pi, Oh My Pi): the current branch, "
+                "followed by the other branches (appendix), or the whole tree in "
+                f"the order it was written. Default: {branches.value}."
+            ),
+        )
+
+    p_show = sub.add_parser("show", help="Print a session's transcript as Markdown.")
+    session_args(p_show, branches=BranchMode.CURRENT)
+    p_show.set_defaults(func=cmd_show)
+
+    p_export = sub.add_parser(
+        "export",
+        help="Export a session's transcript to a Markdown file.",
+        description="Write a session's transcript to a Markdown file; it never overwrites one.",
+    )
+    session_args(p_export, branches=BranchMode.CURRENT)
+    p_export.add_argument(
+        "--dir", metavar="DIR", help="Where to write it (default: ./session-exports)."
+    )
+    p_export.set_defaults(func=cmd_export)
+
+    p_delete = sub.add_parser(
+        "delete",
+        help="Permanently delete a session, after a preview.",
+        description=(
+            "Show everything deleting a session would remove, refuse and keep, "
+            "then delete it once confirmed: a plain yes, or the phrase DELETE "
+            "for a session in use. There is no undo. Exits 1 if anything is "
+            "refused or kept."
+        ),
+    )
+    session_args(p_delete, branches=BranchMode.TREE)
+    p_delete.add_argument(
+        "--export-first",
+        action="store_true",
+        help="Export the transcript first (as --branches says); nothing is deleted if that fails.",
+    )
+    p_delete.add_argument(
+        "--dir", metavar="DIR", help="Where --export-first writes (default: ./session-exports)."
+    )
+    p_delete.add_argument(
+        "--project-state",
+        action="store_true",
+        help=(
+            "Also remove the project's own state (its memory, settings, store "
+            "folder) — only when this is the project's last session."
+        ),
+    )
+    p_delete.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the preview and stop; exit 1 if any of it would be refused or kept.",
+    )
+    p_delete.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip the confirmation, the typed DELETE for a live session included.",
+    )
+    p_delete.set_defaults(func=cmd_delete)
+
+    p_orphans = sub.add_parser(
+        "orphans",
+        help="List orphaned session files and folders, or delete them.",
+        description=(
+            "List what harnesses left behind: folders of projects that no longer "
+            "exist, empty files, stale artifacts. --delete deletes every orphan "
+            "listed, after a preview and a confirmation."
+        ),
+    )
+    p_orphans.add_argument("--harness", help="Only this harness's orphans.")
+    p_orphans.add_argument(
+        "--delete", action="store_true", help="Delete every orphan listed, after a preview."
+    )
+    p_orphans.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --delete: show the preview and stop; exit 1 if any of it would be refused.",
+    )
+    p_orphans.add_argument(
+        "--yes", action="store_true", help="With --delete: skip the confirmation."
+    )
+    p_orphans.set_defaults(func=cmd_orphans)
 
     p_move = sub.add_parser(
         "move",
@@ -602,7 +1174,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_harnesses = sub.add_parser("harnesses", help="Show all known harnesses and status.")
     p_harnesses.set_defaults(func=cmd_harnesses)
 
-    p_tui = sub.add_parser("tui", help="Launch the interactive TUI (default).")
+    p_tui = sub.add_parser(
+        "tui", help="Launch the interactive TUI (the default; needs the tui extra)."
+    )
     p_tui.set_defaults(func=cmd_tui)
 
     p_version = sub.add_parser(
@@ -621,17 +1195,63 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+#: The packages the TUI needs. They come with the ``tui`` extra, and nothing
+#: outside :mod:`sx.tui` may import them (ruff's TID251 enforces it).
+_TUI_PACKAGES = frozenset({"textual", "rich"})
+
+
+def _tui_missing(exc: ImportError) -> bool:
+    """Return True if ``exc`` means the ``tui`` extra is not installed.
+
+    Only a missing Textual or Rich counts: any other import error is a fault in
+    the TUI itself, and must not be passed off as a missing extra.
+
+    Args:
+        exc: The error raised importing the TUI.
+
+    Returns:
+        Whether the module that could not be imported is Textual or Rich.
+    """
+    return (exc.name or "").partition(".")[0] in _TUI_PACKAGES
+
+
+def tui_hint() -> str:
+    """Say how to get the interactive browser, and what works without it.
+
+    Returns:
+        A few lines for stderr.
+    """
+    spec = f'"sx[tui] @ git+{update_mod.GIT_URL}"'
+    return (
+        "The interactive browser is not installed: it needs Textual, which comes "
+        "with the optional `tui` extra.\n"
+        f"  run it:        uvx --from {spec} sx\n"
+        f"  install it:    uv tool install --force {spec}\n"
+        "  from a clone:  uv run --extra tui sx\n"
+        "Everything else works without it: sx list, show, export, delete, orphans, "
+        "move and memory (see sx --help)."
+    )
+
+
 def cmd_tui(args: argparse.Namespace) -> int:
-    """Handle ``sx tui``: launch the interactive browser.
+    """Handle ``sx tui`` and bare ``sx``: launch the interactive browser.
+
+    Without the ``tui`` extra there is no browser to launch; the user is told
+    how to get it instead of being shown a traceback.
 
     Args:
         args: Parsed CLI arguments (unused).
 
     Returns:
-        Process exit code.
+        Process exit code: ``1`` when the ``tui`` extra is not installed.
     """
-    from sx.tui.app import run_app
-
+    try:
+        from sx.tui.app import run_app
+    except ImportError as exc:
+        if not _tui_missing(exc):
+            raise
+        print(tui_hint(), file=sys.stderr)
+        return 1
     return run_app(check_updates=not update_mod.opted_out())
 
 
@@ -719,7 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "command", None):
         return cmd_tui(args)
 
-    return args.func(args)
+    try:
+        return args.func(args)
+    except _Stop as stop:
+        return stop.code
 
 
 if __name__ == "__main__":

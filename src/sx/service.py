@@ -23,9 +23,11 @@ import json
 import os
 import shutil
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+from sx.export import session_gone
 from sx.model import (
     Capability,
     DeleteResult,
@@ -35,6 +37,8 @@ from sx.model import (
     Orphan,
     ProjectLeftovers,
     Session,
+    SessionDeleteOutcome,
+    SessionDeletePlan,
 )
 from sx.util import is_under
 
@@ -207,7 +211,114 @@ class DeleteService(_OperationService):
         )
         return result
 
+    def session_gone(self, session: Session) -> bool:
+        """Return True if ``session`` no longer exists.
+
+        Args:
+            session: The session to check.
+
+        Returns:
+            See :func:`sx.export.session_gone`.
+        """
+        return session_gone(self._adapters.get(session.harness), session)
+
+    def plan_session_delete(
+        self,
+        session: Session,
+        sessions_by_harness: dict[str, list[Session]] | None = None,
+    ) -> SessionDeletePlan:
+        """Work out what deleting ``session`` involves, before it is confirmed.
+
+        Args:
+            session: The session to delete.
+            sessions_by_harness: An already-discovered pool, reused to count the
+                project's other sessions.
+
+        Returns:
+            The plan to show, to confirm, and to hand to
+            :meth:`finish_session_delete`.
+        """
+        project = session.project_path
+        return SessionDeletePlan(
+            session=session,
+            live=self.is_active(session),
+            preview=self.preview(session),
+            leftovers=self.project_leftovers(project) if project else {},
+            remaining=self.remaining_sessions(session, sessions_by_harness),
+        )
+
+    def finish_session_delete(
+        self, plan: SessionDeletePlan, *, cleanup: bool = False
+    ) -> SessionDeleteOutcome:
+        """Delete a confirmed session, first checking again what may have changed.
+
+        The steps, in order; each that fails stops the rest:
+
+        1. A session deleted elsewhere since the plan is reported gone. Its
+           file can no longer be read, which the liveness check would take for
+           activity.
+        2. A session that turned live since the plan is refused: its
+           confirmation never asked for the live-session phrase.
+        3. The session is deleted, and the op-log records it.
+        4. With ``cleanup``, and only if the plan offered it, the project state
+           goes — unless the session stayed, since the project still has it, or
+           the stores, counted again, hold another session in the project or
+           cannot all be counted.
+
+        An export the user asked for is written before this is called, and one
+        that fails must stop the delete.
+
+        Args:
+            plan: The confirmed plan, from :meth:`plan_session_delete`.
+            cleanup: Whether the user chose to remove the project state too.
+
+        Returns:
+            What was done.
+        """
+        session = plan.session
+        if self.session_gone(session):
+            return SessionDeleteOutcome(gone=True)
+        if not plan.live and self.is_active(session):
+            return SessionDeleteOutcome(became_live=True)
+        result = self.delete(session)
+        outcome = SessionDeleteOutcome(result=result, log_error=self.last_log_error)
+        if not (cleanup and plan.offers_cleanup):
+            return outcome
+        if result.failed or session.primary_path in result.refused:
+            outcome.cleanup_kept = "the session itself was not deleted."
+            return outcome
+        others = self.remaining_sessions(session)
+        if others is None:
+            outcome.cleanup_kept = (
+                "not every harness could be checked for other sessions in this project."
+            )
+        elif others:
+            outcome.cleanup_kept = f"{others} other session(s) now use this project."
+        else:
+            outcome.cleanup = self.delete_project_leftovers(plan.leftovers)
+            outcome.log_error = outcome.log_error or self.last_log_error
+        return outcome
+
     # --- orphans ---------------------------------------------------------
+
+    def collect_orphans(self) -> list[Orphan]:
+        """Gather the orphans every capable, installed harness reports.
+
+        A harness whose scan fails is left out: that only means fewer orphans
+        are offered.
+
+        Returns:
+            The orphans, harness by harness.
+        """
+        orphans: list[Orphan] = []
+        for adapter in self._adapters.values():
+            if Capability.ORPHANS not in adapter.capabilities or not adapter.available():
+                continue
+            try:
+                orphans.extend(adapter.find_orphans())
+            except Exception:  # noqa: BLE001, S112
+                continue
+        return orphans
 
     def preview_orphan(self, orphan: Orphan) -> DeleteResult:
         """Return a dry-run :class:`DeleteResult` for an orphan."""
@@ -440,6 +551,38 @@ class DeleteService(_OperationService):
         if result.note:
             entry["note"] = result.note
         self._write_log(entry)
+
+
+def confirmed_orphans(
+    previews: list[tuple[Orphan, DeleteResult]],
+) -> list[tuple[Orphan, dict[Path, str]]]:
+    """Narrow each previewed orphan to what its confirmation showed as removable.
+
+    Only that may be deleted. A path the confirmation showed as refused stays
+    refused even if the reason has lapsed since — the quiet window ran out
+    while the phrase was being typed, say — and goes to the delete with its
+    reason, for the op-log and the outcome. An orphan keeps its own paths
+    rather than the preview's list: a path the adapter deletes around what it
+    keeps (an Oh My Pi bucket, emptied around its lock files) is listed as what
+    is inside it, and must reach the delete whole, for the checks made on it at
+    the moment of deletion.
+
+    Args:
+        previews: Each orphan with its dry run, as the confirmation showed them.
+
+    Returns:
+        Each orphan, in order, narrowed to its own paths less those shown as
+        refused or found gone — so it may be left with none — paired with the
+        paths shown as refused and why. Hand each pair to
+        :meth:`DeleteService.delete_orphan`.
+    """
+    return [
+        (
+            replace(orphan, paths=[p for p in orphan.paths if p not in result.skipped]),
+            dict(result.refused),
+        )
+        for orphan, result in previews
+    ]
 
 
 def _no_move_adapter(harness: str, *, dry_run: bool) -> MoveResult:

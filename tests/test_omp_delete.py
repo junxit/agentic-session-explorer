@@ -18,11 +18,8 @@ import pytest
 
 from sx.adapters.omp import OmpAdapter
 from sx.model import OrphanKind
-from sx.tui.app import SxApp
-from sx.tui.screens import ConfirmDeleteScreen
 from sx.util import is_within
 from tests import test_omp_adapter as base
-from tests.test_orphan_screen import _open_orphans, _type, _wire
 
 sandbox = base.sandbox
 old = base.old
@@ -318,6 +315,12 @@ async def test_the_orphan_screen_checks_a_bucket_emptied_around_its_lock_files_a
     reach the delete whole: handed those two alone, the delete never asked
     whether the bucket's project was still gone, and took the session.
     """
+    # The only TUI test here: the rest must also run where Textual is absent.
+    pytest.importorskip("textual")
+    from sx.tui.app import SxApp
+    from sx.tui.screens import ConfirmDeleteScreen
+    from tests.test_orphan_screen import _open_orphans, _type, _wire
+
     monkeypatch.setattr("sx.tui.app.build_registry", lambda: ([], []))
     gone = tmp_path / "sx-gone" / "proj"
     path = base._session(gone, "D")

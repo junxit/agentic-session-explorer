@@ -23,6 +23,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("textual")
+
 from textual.widgets import RichLog
 
 from sx.adapters.base import HarnessAdapter

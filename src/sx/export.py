@@ -1,6 +1,6 @@
 """Export a normalized transcript to a Markdown file.
 
-Like :mod:`sx.render`, this module operates only on
+Like :mod:`sx.tui.render`, this module operates only on
 :class:`~sx.model.Message` and :class:`~sx.model.Transcript`, so it works for
 every harness — including those that keep a session's abandoned branches, which
 can be exported in any :class:`~sx.model.BranchMode`. Export is offered
@@ -16,7 +16,6 @@ from datetime import datetime
 from pathlib import Path
 
 from sx.model import BranchMode, Message, Role, Session, Transcript
-from sx.render import marker_label
 from sx.util import sanitize_text
 
 
@@ -56,6 +55,22 @@ def session_gone(adapter, session: Session) -> bool:
         return probe(session) is None
     except Exception:  # noqa: BLE001 - a failing probe proves nothing either way
         return False
+
+
+def marker_label(message: Message) -> str:
+    """Return a divider marker's text as one sanitized line.
+
+    Shared with the TUI's viewer (:mod:`sx.tui.render`) so a divider reads the
+    same in the viewer and in an export.
+
+    Args:
+        message: A message with ``marker`` set.
+
+    Returns:
+        The marker text, newlines folded into spaces and control characters
+        neutralized.
+    """
+    return sanitize_text(message.text.replace("\n", " ").strip())
 
 
 #: Emoji/label shown for each role in exported Markdown.
@@ -118,6 +133,7 @@ def messages_to_markdown(
     *,
     now: datetime | None = None,
     branches: str | None = None,
+    exported: bool = True,
 ) -> str:
     """Render a session and its transcript to a Markdown document.
 
@@ -133,6 +149,8 @@ def messages_to_markdown(
             :meth:`~sx.model.Transcript.describe` line — recorded as a
             ``Branches`` metadata line. ``None`` (a session that never
             branched) adds nothing.
+        exported: Whether to record when the document was made. ``sx show``
+            prints the same document without it: nothing was exported.
 
     Returns:
         A complete Markdown document as a string.
@@ -152,7 +170,8 @@ def messages_to_markdown(
         lines.append(f"- **Branches:** {sanitize_text(branches)}")
     if session.is_orphan:
         lines.append("- **Orphan:** yes (originating project no longer exists)")
-    lines.append(f"- **Exported:** {stamp.strftime('%Y-%m-%d %H:%M')}")
+    if exported:
+        lines.append(f"- **Exported:** {stamp.strftime('%Y-%m-%d %H:%M')}")
     lines.append("")
     lines.append("---")
     lines.append("")
@@ -211,7 +230,7 @@ def export_filename(session: Session) -> str:
     return f"{session.harness}-{date}-{_id_slug(session.session_id)}-{_slug(session.title)}.md"
 
 
-def _load_transcript(adapter, session: Session) -> Transcript:
+def load_transcript(adapter, session: Session) -> Transcript:
     """Load ``session`` through ``adapter``, branches included when it has any.
 
     Args:
@@ -259,7 +278,7 @@ def export_session(
             no longer exists (see :func:`session_gone`). No file is written.
     """
     if transcript is None:
-        transcript = _load_transcript(adapter, session)
+        transcript = load_transcript(adapter, session)
     if not (transcript.current or transcript.branched) and session_gone(adapter, session):
         raise SessionGoneError(f"the session's file no longer exists: {session.primary_path}")
     dest = dest_dir or default_export_dir()

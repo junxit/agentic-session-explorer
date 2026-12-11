@@ -40,13 +40,16 @@ jobs:
       - run: uv run --locked ruff format --check
 
   test:
-    name: Tests (${{ matrix.os }})
+    name: Tests (${{ matrix.os }}, ${{ matrix.flavor }})
     strategy:
       fail-fast: false
       matrix:
         # macOS only for now: sx is developed and verified there, and the
         # suite does not pass on Linux yet (issue #17).
         os: [macos-26]
+        # full: with the TUI. lite: without Textual or Rich, as sx is
+        # installed where they cannot be; the TUI's own tests skip themselves.
+        flavor: [full, lite]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -57,5 +60,34 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
-      - run: uv sync --locked --extra dev
+      - run: uv sync --locked --extra ${{ matrix.flavor == 'full' && 'dev' || 'test' }}
+      - name: The lite environment has neither Textual nor Rich
+        if: matrix.flavor == 'lite'
+        run: >-
+          uv run --locked python -c "import importlib.util as u, sys;
+          sys.exit(bool(u.find_spec('textual') or u.find_spec('rich')))"
       - run: uv run --locked pytest -W error -p no:cacheprovider
+
+  no-index:
+    name: Lite install with no package index
+    # A machine whose package mirror carries neither Textual nor a build
+    # backend: uv builds sx with the backend built into it, and the lite
+    # install needs nothing else, so no step may download a package.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Build with nothing to download
+        run: uv build --no-index --wheel
+      - name: Run the wheel, as uvx or uv tool install would
+        run: uvx --no-index --from dist/*.whl sx --version
+      - name: Run from the clone, as uv run would behind a mirror
+        run: uv run --no-index sx list
+        env:
+          UV_FROZEN: "1"
