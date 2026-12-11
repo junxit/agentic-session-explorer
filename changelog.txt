@@ -1,6 +1,83 @@
 Changelog
 =========
 
+0.10.0
+------
+The TUI is now optional. Plain sx is a command-line tool that needs nothing
+but Python, for machines that cannot install Textual, and it still shows,
+exports and deletes sessions; sx[tui] is the interactive browser, as before.
+sx also builds without downloading a build backend, so it installs through a
+package mirror that carries neither Textual nor a build backend.
+
+Upgrading
+- A copy installed before 0.10.0 keeps the TUI only after one reinstall with
+  the tui extra:
+    uv tool install --force "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git"
+  A plain `uv tool upgrade sx`, which the update notice of 0.9.0 and earlier
+  suggests, installs sx without the TUI; bare `sx` then says how to get it
+  back. Later upgrades keep the extra.
+- A uvx alias needs the extra in its command:
+    uvx --from "sx[tui] @ git+https://github.com/junxit/agentic-session-explorer.git" sx
+
+New
+- Commands for working without the TUI: `sx show` prints a session's
+  transcript as Markdown, `sx export` writes it to a file, `sx delete`
+  deletes a session after a preview, and `sx orphans` lists orphaned files
+  and folders, deleting them with --delete. A session is named by its id, or
+  by at least its first four characters; an id that matches several sessions
+  deletes none.
+- Bare `sx` without the TUI says how to get it, instead of failing with a
+  traceback.
+
+Safety
+- `sx delete` and `sx orphans --delete` confirm as the TUI does, with the
+  same preview, built by the same code. A session in use needs the phrase
+  DELETE; several orphans, or one that removes more than one path, need
+  DELETE <n>; and without a terminal nothing is deleted unless --yes is given.
+- Once confirmed, the session is checked again: one deleted elsewhere is
+  reported gone, and one that turned live after a plain yes is left alone.
+  --export-first writes the archive first, and a failed export stops the
+  delete. --project-state removes a project's own state only with its last
+  session, counted again after the confirmation.
+- The TUI's delete now runs these same steps, from DeleteService: one plan,
+  one preview and one set of checks for both front ends.
+
+Changed
+- Textual and Rich moved to the `tui` extra. Plain sx has no dependencies.
+- sx builds with uv's own build backend, uv_build, which uv runs from the copy
+  built into it, downloading nothing, when its version is 0.13.8 or a later
+  0.13 release. Its requirement is a range for that reason; every other pin
+  stays exact. From a clone behind a mirror without Textual, run uv with
+  UV_FROZEN=1: uv.lock lists Textual, and a plain `uv run` checks the lock
+  against the mirror.
+- License metadata uses the standard license and license-files fields; the
+  wheel still includes LICENSE.
+
+Fixed
+- `sx memory --delete` asked for the phrase MOVE to confirm a deletion. It
+  asks for DELETE.
+- A failed op-log write for a session delete could be hidden when the
+  project's state was removed in the same step. Both are reported now.
+
+Project
+- Dependencies (Dependabot): ruff 0.17.6; astral-sh/setup-uv 10.4.0, then
+  10.4.2, each pinned to the commit its tag points to.
+- Only src/sx/tui/ may import Textual or Rich: ruff's TID251 refuses it
+  anywhere else, and a test catches an import that reaches them through
+  another module. render.py moved under sx/tui/.
+- CI runs the suite twice, with the TUI and without Textual or Rich, and a
+  third job builds and runs sx without the TUI with no package index at all.
+- README: both installs, the upgrade for existing copies, working behind a
+  package mirror, and deleting from the command line.
+
+Testing
+- 1,754 tests pass on macOS with every warning treated as an error, 34 of
+  them new. Without Textual or Rich installed, 1,617 pass and the 11 that
+  need them skip.
+- With uv 0.13.14, no package index and an empty cache, sx builds, runs from
+  a git URL through uvx, and runs from a clone; 0.9.0 fails there for want of
+  hatchling.
+
 0.9.0
 -----
 sx now supports Google's Antigravity CLI (agy): its conversations can be
