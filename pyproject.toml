@@ -43,7 +43,7 @@ dev = [
 # a package mirror that carries no build backend. An exact pin would allow that
 # for one uv release only, hence a range: one minor series, as uv recommends.
 # Raise it on purpose when uv moves to a new minor version.
-requires = ["uv_build>=0.13.8,<0.14"]
+requires = ["uv_build>=0.13.17,<0.14"]
 build-backend = "uv_build"
 
 [tool.pytest.ini_options]
